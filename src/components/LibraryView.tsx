@@ -103,6 +103,50 @@ async function blobToJpegBase64(blob: Blob, maxWidth = 1200): Promise<{ previewU
   });
 }
 
+function tryDecodeBase64Pdf(rawText: string): File | null {
+  // Base64 of "%PDF-" always starts with "JVBERi"
+  // Also allow optional prefix like "FILENAME:xxx.pdf|JVBERi..."
+  let fileName = `GoodNotes共有_${new Date().toLocaleTimeString('ja-JP', {
+    hour: '2-digit',
+    minute: '2-digit',
+  }).replace(':', '')}.pdf`;
+  let body = rawText.trim();
+
+  if (body.startsWith('FILENAME:')) {
+    const sepIdx = body.indexOf('|');
+    if (sepIdx > 9) {
+      const candidateName = body.slice(9, sepIdx).trim();
+      if (candidateName) {
+        fileName = candidateName.toLowerCase().endsWith('.pdf') ? candidateName : `${candidateName}.pdf`;
+      }
+      body = body.slice(sepIdx + 1).trim();
+    }
+  }
+
+  // Strip data URL header if present
+  if (body.startsWith('data:application/pdf;base64,')) {
+    body = body.slice('data:application/pdf;base64,'.length);
+  }
+
+  // Remove whitespace/linebreaks (iOS Shortcuts Base64 encode adds line breaks every 76 chars by default!)
+  const cleaned = body.replace(/\s+/g, '');
+  if (!cleaned.startsWith('JVBERi')) {
+    return null;
+  }
+
+  try {
+    const binary = atob(cleaned);
+    const len = binary.length;
+    const bytes = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return new File([bytes], fileName, { type: 'application/pdf' });
+  } catch {
+    return null;
+  }
+}
+
 export function LibraryView({
   units,
   questions,
@@ -129,7 +173,7 @@ export function LibraryView({
 
   // Direct paste / GoodNotes Shortcut / Lasso image paste state
   const [inputMode, setInputMode] = useState<'direct' | 'pdf'>(() =>
-    incomingImportMode === 'clipboard' ? 'direct' : 'pdf'
+    incomingImportMode === 'clipboard' || incomingImportMode === 'pdf' ? 'direct' : 'pdf'
   );
   const [manualText, setManualText] = useState('');
   const [pastedImages, setPastedImages] = useState<PastedImageItem[]>([]);
@@ -154,11 +198,11 @@ export function LibraryView({
 
   const shortcutTargetUrl =
     typeof window !== 'undefined'
-      ? `${window.location.origin}${window.location.pathname}?import=clipboard`
-      : 'https://shanggangzhongtai-tech.github.io/pharma-core-90/?import=clipboard';
+      ? `${window.location.origin}${window.location.pathname}?import=pdf`
+      : 'https://shanggangzhongtai-tech.github.io/pharma-core-90/?import=pdf';
 
   useEffect(() => {
-    if (incomingImportMode === 'clipboard') {
+    if (incomingImportMode === 'clipboard' || incomingImportMode === 'pdf') {
       setInputMode('direct');
     }
   }, [incomingImportMode]);
@@ -181,11 +225,12 @@ export function LibraryView({
     }
   };
 
-  // Read clipboard (images AND/OR text) via one tap — ideal for GoodNotes Shortcuts & Lasso Copy!
+  // Read clipboard (Full PDF via Base64 / native PDF blob / images / text) via one tap
   const handleReadFromClipboard = async () => {
     setErrorMsg(null);
     try {
       let gotSomething = false;
+      let restoredPdfFile: File | null = null;
 
       const clip = navigator.clipboard;
       if (clip && typeof clip.read === 'function') {
@@ -195,6 +240,13 @@ export function LibraryView({
           const textChunks: string[] = [];
 
           for (const item of items) {
+            if (item.types.includes('application/pdf') || item.types.includes('web application/pdf')) {
+              const pdfType = item.types.includes('application/pdf') ? 'application/pdf' : 'web application/pdf';
+              const pdfBlob = await item.getType(pdfType);
+              restoredPdfFile = new File([pdfBlob], 'GoodNotes共有資料.pdf', { type: 'application/pdf' });
+              gotSomething = true;
+              break;
+            }
             const imageType = item.types.find((t) => t.startsWith('image/'));
             if (imageType) {
               const blob = await item.getType(imageType);
@@ -211,24 +263,37 @@ export function LibraryView({
               const blob = await item.getType('text/plain');
               const txt = (await blob.text()).trim();
               if (txt) {
+                const maybePdf = tryDecodeBase64Pdf(txt);
+                if (maybePdf) {
+                  restoredPdfFile = maybePdf;
+                  gotSomething = true;
+                  break;
+                }
                 textChunks.push(txt);
                 gotSomething = true;
               }
             }
           }
 
-          if (newImages.length > 0) {
-            setPastedImages((prev) => [...prev, ...newImages].slice(0, 10));
-          }
-          if (textChunks.length > 0) {
-            setManualText((prev) => (prev ? `${prev}\n\n${textChunks.join('\n')}` : textChunks.join('\n')));
+          if (!restoredPdfFile) {
+            if (newImages.length > 0) {
+              setPastedImages((prev) => [...prev, ...newImages].slice(0, 10));
+            }
+            if (textChunks.length > 0) {
+              setManualText((prev) => (prev ? `${prev}\n\n${textChunks.join('\n')}` : textChunks.join('\n')));
+            }
           }
         } catch {
           // Fallback to readText
           if (typeof clip.readText === 'function') {
             const text = await clip.readText();
             if (text.trim()) {
-              setManualText((prev) => (prev ? `${prev}\n\n${text.trim()}` : text.trim()));
+              const maybePdf = tryDecodeBase64Pdf(text);
+              if (maybePdf) {
+                restoredPdfFile = maybePdf;
+              } else {
+                setManualText((prev) => (prev ? `${prev}\n\n${text.trim()}` : text.trim()));
+              }
               gotSomething = true;
             }
           }
@@ -236,9 +301,24 @@ export function LibraryView({
       } else if (clip && typeof clip.readText === 'function') {
         const text = await clip.readText();
         if (text.trim()) {
-          setManualText((prev) => (prev ? `${prev}\n\n${text.trim()}` : text.trim()));
+          const maybePdf = tryDecodeBase64Pdf(text);
+          if (maybePdf) {
+            restoredPdfFile = maybePdf;
+          } else {
+            setManualText((prev) => (prev ? `${prev}\n\n${text.trim()}` : text.trim()));
+          }
           gotSomething = true;
         }
+      }
+
+      if (restoredPdfFile) {
+        onClearIncomingImport?.();
+        setInputMode('pdf');
+        await handleFilesPicked([restoredPdfFile]);
+        setSuccessNotice(
+          `GoodNotesからPDFファイル本体（${(restoredPdfFile.size / 1024).toFixed(0)} KB）を直接受け取りました！科目と試験区分を選んで取り込みボタンを押してください。`
+        );
+        return;
       }
 
       if (gotSomething) {
@@ -248,18 +328,32 @@ export function LibraryView({
         );
       } else {
         setErrorMsg(
-          'クリップボードが空です。GoodNotesで共有ショートカットを実行するか、なげなわツールでコピーしてからもう一度タップしてください（下の入力欄を長押し→ペーストでも貼り付けできます）。'
+          'クリップボードが空です。GoodNotesの共有メニューからショートカットで送信するか、なげなわコピーしてからもう一度タップしてください。'
         );
       }
     } catch {
       setErrorMsg(
-        'ブラウザのクリップボード許可が必要です。下の入力エリアをタップして「ペースト（貼り付け）」するか、ブラウザでペーストを許可してください。'
+        'iPadの「ペーストを許可」ポップアップで「ペーストを許可」をタップしてください（または下の入力欄を長押し→ペーストしてください）。'
       );
     }
   };
 
-  // Support native Cmd+V / iPad Paste directly inside the direct area (handles both images & text!)
+  // Support native Cmd+V / iPad Paste directly inside the direct area (handles Base64 PDF, images & text!)
   const handlePasteEvent = async (e: React.ClipboardEvent) => {
+    const pastedTxt = e.clipboardData?.getData('text/plain') || '';
+    if (pastedTxt) {
+      const maybePdf = tryDecodeBase64Pdf(pastedTxt);
+      if (maybePdf) {
+        e.preventDefault();
+        onClearIncomingImport?.();
+        setInputMode('pdf');
+        await handleFilesPicked([maybePdf]);
+        setSuccessNotice(
+          `GoodNotesからPDFファイル本体（${(maybePdf.size / 1024).toFixed(0)} KB）を直接受け取りました！`
+        );
+        return;
+      }
+    }
     const items = Array.from(e.clipboardData?.items || []);
     const imageItems = items.filter((item) => item.type.startsWith('image/'));
     if (imageItems.length > 0) {
@@ -585,16 +679,16 @@ export function LibraryView({
   return (
     <div className="space-y-6 animate-fade-in">
       {/* Incoming GoodNotes Shortcut One-Tap Receive Banner */}
-      {incomingImportMode === 'clipboard' && (
+      {(incomingImportMode === 'clipboard' || incomingImportMode === 'pdf') && (
         <div className="rounded-2xl bg-gradient-to-r from-indigo-600 via-teal-600 to-sky-600 p-4 sm:p-5 text-white shadow-md flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 animate-fade-in">
           <div className="flex items-start gap-3">
             <Zap className="h-6 w-6 text-amber-300 shrink-0 mt-0.5" />
             <div>
               <div className="text-sm sm:text-base font-extrabold">
-                GoodNotes（ショートカット）から届きました！
+                GoodNotes の共有から PDF データが届きました！
               </div>
               <p className="text-xs text-white/90 mt-0.5">
-                下のボタンを押すと、ファイルアプリを経由せずにそのまま中身を取り込めます。
+                下のボタンを押して「ペーストを許可」をタップすると、PDFファイル本体がそのまま読み込まれます。
               </p>
             </div>
           </div>
@@ -604,7 +698,7 @@ export function LibraryView({
             className="inline-flex items-center gap-2 rounded-xl bg-amber-300 px-5 py-2.5 text-xs sm:text-sm font-extrabold text-slate-950 hover:bg-amber-200 transition cursor-pointer shrink-0"
           >
             <ClipboardPaste className="h-4 w-4" />
-            ワンタップで受け取る
+            PDFをワンタップで受け取る
           </button>
         </div>
       )}
@@ -675,15 +769,15 @@ export function LibraryView({
                   iPadの純正「<strong>ショートカット</strong>」アプリを開き「<strong>＋</strong>」→ 名前を「<strong>PharmaCore 90へ送る</strong>」にし、詳細（i）から「<strong>共有シートに表示</strong>（PDFを受け取る）」をON
                 </li>
                 <li>
-                  アクションを3つ並べる：
+                  アクションを3つ並べる（手書き・画像PDFも丸ごと送れます）：
                   <div className="mt-1 rounded-lg bg-slate-50 border border-slate-200 p-2 font-medium text-[11px] space-y-0.5">
-                    <div>① 「<strong>PDFからテキストを取得</strong>」（入力：ショートカットの入力）</div>
-                    <div>② 「<strong>クリップボードにコピー</strong>」（PDFからのテキスト）</div>
+                    <div>① 「<strong>Base64でエンコード</strong>」（入力：ショートカットの入力）</div>
+                    <div>② 「<strong>クリップボードにコピー</strong>」（Base64エンコード済みのデータ）</div>
                     <div>③ 「<strong>URLを開く</strong>」（下の専用URLを貼り付け）</div>
                   </div>
                 </li>
                 <li>
-                  あとは毎回 GoodNotes で「共有（↑）」→「すべてを書き出す（PDF）」→「<strong>PharmaCore 90へ送る</strong>」を選ぶだけで、このアプリが自動で開いて1タップで取り込めます！
+                  あとは毎回 GoodNotes で「共有（↑）」→「<strong>すべてを書き出す</strong>」→「<strong>PDF</strong>」→「<strong>書き出す</strong>」→ 共有メニューの「<strong>PharmaCore 90へ送る</strong>」を押すだけで、PDF丸ごと直接このアプリに届きます！
                 </li>
               </ol>
 
