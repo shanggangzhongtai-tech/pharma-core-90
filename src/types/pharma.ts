@@ -243,6 +243,7 @@ export interface TestAttempt {
 export interface AppSettings {
   geminiApiKey: string;
   geminiModel: string;
+  googleClientId: string;
   targetScore: number;
   requireEssenceBeforeTest: boolean;
 }

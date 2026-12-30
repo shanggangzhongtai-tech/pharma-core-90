@@ -21,6 +21,7 @@ const SKIP_AUTO_SEED_KEY = 'pharmacore90_skip_auto_seed_v1';
 export const DEFAULT_SETTINGS: AppSettings = {
   geminiApiKey: '',
   geminiModel: 'gemini-2.5-flash',
+  googleClientId: '',
   targetScore: 90,
   requireEssenceBeforeTest: true,
 };

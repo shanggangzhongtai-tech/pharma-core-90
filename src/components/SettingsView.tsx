@@ -13,6 +13,7 @@ import {
   Trash2,
   Eraser,
   AlertTriangle,
+  Cloud,
 } from 'lucide-react';
 import type { AppSettings } from '../types/pharma';
 import {
@@ -166,6 +167,23 @@ export function SettingsView({ settings, onUpdateSettings, onDataReloaded }: Set
                 <option value="gemini-2.5-pro">gemini-2.5-pro（難関の複合実践問題・深い横断分析向け）</option>
                 <option value="gemini-2.0-flash">gemini-2.0-flash（軽量・高速）</option>
               </select>
+            </div>
+
+            <div className="pt-2 border-t border-slate-100">
+              <label className="flex items-center gap-1.5 text-xs font-bold text-slate-700 mb-1.5">
+                <Cloud className="h-4 w-4 text-teal-600" />
+                Google OAuth クライアントID（GoodNotes × Google ドライブ自動連携用）
+              </label>
+              <input
+                type="text"
+                value={draft.googleClientId}
+                onChange={(e) => setDraft({ ...draft, googleClientId: e.target.value })}
+                placeholder="1234567890-xxxxxxxxxxxxxxxx.apps.googleusercontent.com"
+                className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm font-mono text-slate-800 focus:border-teal-500 focus:outline-none focus:ring-2 focus:ring-teal-500/20"
+              />
+              <p className="text-[11px] text-slate-500 mt-1">
+                教材画面の「Googleドライブ自動連携」タブにある3分セットアップ手順からも設定できます。
+              </p>
             </div>
           </div>
         </section>

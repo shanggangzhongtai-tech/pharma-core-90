@@ -337,6 +337,7 @@ export function App() {
               units={units}
               questions={questions}
               settings={settings}
+              onUpdateSettings={handleUpdateSettings}
               incomingImportMode={incomingImportMode}
               onClearIncomingImport={() => {
                 setIncomingImportMode(null);

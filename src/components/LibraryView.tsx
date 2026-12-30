@@ -19,8 +19,8 @@ import {
   Layers,
   X,
   ClipboardPaste,
-  Copy,
   Zap,
+  Cloud,
 } from 'lucide-react';
 import {
   EXAM_TERM_LABELS,
@@ -43,13 +43,16 @@ import {
   type PdfPageImage,
 } from '../services/pdfService';
 import { analyzePdfToStudyUnit, type AnalyzedUnitPayload } from '../services/aiGeneratorService';
+import { downloadDrivePdfAsFile, type DriveItem } from '../services/googleDriveService';
 import { SubjectBadge } from './SubjectBadge';
 import { EssenceCard } from './EssenceCard';
+import { GoogleDriveBrowserPanel } from './GoogleDriveBrowserPanel';
 
 interface LibraryViewProps {
   units: StudyUnit[];
   questions: Question[];
   settings: AppSettings;
+  onUpdateSettings: (next: AppSettings) => void;
   incomingImportMode?: string | null;
   onClearIncomingImport?: () => void;
   onUnitAdded: (payload: AnalyzedUnitPayload) => Promise<void>;
@@ -151,6 +154,7 @@ export function LibraryView({
   units,
   questions,
   settings,
+  onUpdateSettings,
   incomingImportMode,
   onClearIncomingImport,
   onUnitAdded,
@@ -169,11 +173,14 @@ export function LibraryView({
   const [usePageRange, setUsePageRange] = useState<boolean>(false);
   const [captureHandwritingImages, setCaptureHandwritingImages] = useState<boolean>(true);
   const [showGoodNotesGuide, setShowGoodNotesGuide] = useState<boolean>(false);
-  const [copiedShortcutUrl, setCopiedShortcutUrl] = useState<boolean>(false);
 
-  // Direct paste / GoodNotes Shortcut / Lasso image paste state
-  const [inputMode, setInputMode] = useState<'direct' | 'pdf'>(() =>
-    incomingImportMode === 'clipboard' || incomingImportMode === 'pdf' ? 'direct' : 'pdf'
+  // Google Drive GoodNotes Auto-Backup state
+  const [selectedDriveItems, setSelectedDriveItems] = useState<DriveItem[]>([]);
+  const [driveAccessToken, setDriveAccessToken] = useState<string>('');
+
+  // Input mode: default to Google Drive Auto-Sync unless opened from Share Shortcut
+  const [inputMode, setInputMode] = useState<'gdrive' | 'pdf' | 'direct'>(() =>
+    incomingImportMode === 'clipboard' || incomingImportMode === 'pdf' ? 'direct' : 'gdrive'
   );
   const [manualText, setManualText] = useState('');
   const [pastedImages, setPastedImages] = useState<PastedImageItem[]>([]);
@@ -196,11 +203,6 @@ export function LibraryView({
   const [expandedUnitId, setExpandedUnitId] = useState<string | null>(null);
   const [previewTextUnitId, setPreviewTextUnitId] = useState<string | null>(null);
 
-  const shortcutTargetUrl =
-    typeof window !== 'undefined'
-      ? `${window.location.origin}${window.location.pathname}?import=pdf`
-      : 'https://shanggangzhongtai-tech.github.io/pharma-core-90/?import=pdf';
-
   useEffect(() => {
     if (incomingImportMode === 'clipboard' || incomingImportMode === 'pdf') {
       setInputMode('direct');
@@ -214,16 +216,6 @@ export function LibraryView({
     }
     return map;
   }, [questions]);
-
-  const handleCopyShortcutUrl = async () => {
-    try {
-      await navigator.clipboard.writeText(shortcutTargetUrl);
-      setCopiedShortcutUrl(true);
-      window.setTimeout(() => setCopiedShortcutUrl(false), 2000);
-    } catch {
-      // ignore
-    }
-  };
 
   // Read clipboard (Full PDF via Base64 / native PDF blob / images / text) via one tap
   const handleReadFromClipboard = async () => {
@@ -458,8 +450,12 @@ export function LibraryView({
     setErrorMsg(null);
     setSuccessNotice(null);
 
+    if (inputMode === 'gdrive' && selectedDriveItems.length === 0) {
+      setErrorMsg('Google ドライブ一覧から取り込みたい GoodNotes の PDF にチェックを入れてください。');
+      return;
+    }
     if (inputMode === 'pdf' && selectedFiles.length === 0) {
-      setErrorMsg('PDFファイル（または.txt/.md）を選択してください。ファイル経由が面倒な場合は「GoodNotes直接受け取り」タブが使えます。');
+      setErrorMsg('PDFファイル（または.txt/.md）を選択してください。');
       return;
     }
     if (inputMode === 'direct' && manualText.trim().length < 15 && pastedImages.length === 0) {
@@ -523,8 +519,23 @@ export function LibraryView({
         return;
       }
 
+      // Google Drive 選択PDF の場合はまず直接ブラウザメモリへダウンロードして File 配列化する
+      let targetPdfFiles: File[] = selectedFiles;
+      if (inputMode === 'gdrive') {
+        const downloaded: File[] = [];
+        for (let i = 0; i < selectedDriveItems.length; i++) {
+          const item = selectedDriveItems[i];
+          setProcessingStatus(
+            `Google ドライブから「${item.name}」をダウンロード中 (${i + 1}/${selectedDriveItems.length})...`
+          );
+          const file = await downloadDrivePdfAsFile(driveAccessToken, item);
+          downloaded.push(file);
+        }
+        targetPdfFiles = downloaded;
+      }
+
       // PDF 1件または複数件を一括取り込み
-      const totalFiles = selectedFiles.length;
+      const totalFiles = targetPdfFiles.length;
       const workingExistingUnits = [...units];
       const addedTitles: string[] = [];
       let totalQuestionsAdded = 0;
@@ -534,13 +545,13 @@ export function LibraryView({
       let lastNotice: string | undefined;
 
       for (let i = 0; i < totalFiles; i++) {
-        const file = selectedFiles[i];
+        const file = targetPdfFiles[i];
         const prefix = totalFiles > 1 ? `[${i + 1}/${totalFiles}件目: ${file.name}] ` : '';
 
         setProcessingStatus(`${prefix}PDFからテキスト・注釈を抽出しています...`);
         const extracted = await extractPdfContent(file, {
-          startPage: totalFiles === 1 && usePageRange ? startPage : undefined,
-          endPage: totalFiles === 1 && usePageRange ? endPage : undefined,
+          startPage: inputMode === 'pdf' && totalFiles === 1 && usePageRange ? startPage : undefined,
+          endPage: inputMode === 'pdf' && totalFiles === 1 && usePageRange ? endPage : undefined,
           capturePageImages: captureHandwritingImages && Boolean(settings.geminiApiKey.trim()),
           maxImages: 10,
           onProgress: (cur, tot, stage) => {
@@ -553,13 +564,15 @@ export function LibraryView({
         }
 
         const rangeSuffix =
-          totalFiles === 1 && usePageRange
+          inputMode === 'pdf' && totalFiles === 1 && usePageRange
             ? ` (p.${extracted.extractedPageRange.start}-${extracted.extractedPageRange.end})`
             : '';
 
         const resolvedCustomTitle =
           totalFiles === 1 && customTitle.trim()
-            ? `${customTitle.trim()}${usePageRange && !customTitle.includes('p.') ? rangeSuffix : ''}`
+            ? `${customTitle.trim()}${
+                inputMode === 'pdf' && usePageRange && !customTitle.includes('p.') ? rangeSuffix : ''
+              }`
             : `${file.name.replace(/\.(pdf|txt|md)$/i, '')}${rangeSuffix}`;
 
         setProcessingStatus(
@@ -598,6 +611,7 @@ export function LibraryView({
       }
 
       setSelectedFiles([]);
+      setSelectedDriveItems([]);
       setDetectedPageCount(null);
       setUsePageRange(false);
       setCustomTitle('');
@@ -718,7 +732,7 @@ export function LibraryView({
             className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-bold text-indigo-800 hover:bg-indigo-100 transition cursor-pointer"
           >
             <Tablet className="h-4 w-4 text-indigo-600" />
-            ファイル経由なしでGoodNotesから直接送る設定
+            GoodNotes自動連携の使い方
             {showGoodNotesGuide ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
           </button>
           <div className="inline-flex items-center gap-2 rounded-xl border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs font-semibold text-teal-800">
@@ -730,17 +744,17 @@ export function LibraryView({
         </div>
       </div>
 
-      {/* GoodNotes Direct Send Guide (No Files App needed!) */}
+      {/* GoodNotes Auto-Sync Overview Guide */}
       {showGoodNotesGuide && (
-        <section className="rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50/80 via-white to-teal-50/70 p-5 shadow-xs space-y-4 animate-fade-in">
+        <section className="rounded-2xl border border-teal-200 bg-gradient-to-br from-teal-50/80 via-white to-sky-50/70 p-5 shadow-xs space-y-3 animate-fade-in">
           <div className="flex items-start justify-between gap-3">
             <div>
-              <h2 className="text-sm sm:text-base font-bold text-indigo-950 flex items-center gap-2">
-                <Zap className="h-5 w-5 text-indigo-600" />
-                ファイルアプリ不要！GoodNotesから直接このアプリへ送る2つの方法
+              <h2 className="text-sm sm:text-base font-bold text-teal-950 flex items-center gap-2">
+                <Cloud className="h-5 w-5 text-teal-600" />
+                共有ボタンすら不要！GoodNotes × Google ドライブ全自動連携の流れ
               </h2>
               <p className="text-xs text-slate-600 mt-0.5">
-                iPadOSの仕様上、Webアプリ単体では共有メニューに出ませんが、Apple純正「ショートカット」を1回（30秒）作るだけでGoodNotesの共有メニューに直接ボタンを追加できます。
+                一度つなげば、GoodNotesで勉強・書き込みをするだけで自動的にこのアプリの一覧へ最新PDFが並ぶようになります。
               </p>
             </div>
             <button
@@ -752,75 +766,24 @@ export function LibraryView({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
-            {/* Method 1: Apple Shortcuts */}
-            <div className="rounded-xl border border-indigo-200 bg-white p-4 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1 rounded-full bg-indigo-600 px-2.5 py-0.5 text-[11px] font-bold text-white">
-                  方法① 一番ラク（共有メニューに直接追加）
-                </span>
-                <span className="text-[11px] font-semibold text-slate-500">初回30秒だけ設定</span>
-              </div>
-              <div className="font-bold text-slate-900">
-                iPadの「ショートカット」アプリで「PharmaCore 90へ送る」を作成
-              </div>
-              <ol className="list-decimal list-inside space-y-1.5 text-slate-700 leading-relaxed">
-                <li>
-                  iPadの純正「<strong>ショートカット</strong>」アプリを開き「<strong>＋</strong>」→ 名前を「<strong>PharmaCore 90へ送る</strong>」にし、詳細（i）から「<strong>共有シートに表示</strong>（PDFを受け取る）」をON
-                </li>
-                <li>
-                  アクションを3つ並べる（手書き・画像PDFも丸ごと送れます）：
-                  <div className="mt-1 rounded-lg bg-slate-50 border border-slate-200 p-2 font-medium text-[11px] space-y-0.5">
-                    <div>① 「<strong>Base64でエンコード</strong>」（入力：ショートカットの入力）</div>
-                    <div>② 「<strong>クリップボードにコピー</strong>」（Base64エンコード済みのデータ）</div>
-                    <div>③ 「<strong>URLを開く</strong>」（下の専用URLを貼り付け）</div>
-                  </div>
-                </li>
-                <li>
-                  あとは毎回 GoodNotes で「共有（↑）」→「<strong>すべてを書き出す</strong>」→「<strong>PDF</strong>」→「<strong>書き出す</strong>」→ 共有メニューの「<strong>PharmaCore 90へ送る</strong>」を押すだけで、PDF丸ごと直接このアプリに届きます！
-                </li>
-              </ol>
-
-              <div className="flex items-center gap-2 rounded-lg border border-teal-200 bg-teal-50/70 p-2">
-                <code className="text-[11px] text-teal-950 truncate flex-1">{shortcutTargetUrl}</code>
-                <button
-                  type="button"
-                  onClick={() => void handleCopyShortcutUrl()}
-                  className="inline-flex items-center gap-1 rounded-md bg-teal-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-teal-700 shrink-0 cursor-pointer"
-                >
-                  <Copy className="h-3 w-3" />
-                  {copiedShortcutUrl ? 'コピー済' : 'URLコピー'}
-                </button>
-              </div>
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+            <div className="rounded-xl border border-teal-100 bg-white p-3.5 space-y-1">
+              <div className="font-bold text-teal-800">① GoodNotesで自動バックアップON</div>
+              <p className="text-slate-600 leading-relaxed">
+                GoodNotes右上の歯車⚙️ →「クラウドとバックアップ」→「自動バックアップ」をON（保存先：<strong>Google ドライブ</strong>、ファイル形式：<strong>PDF</strong>）。
+              </p>
             </div>
-
-            {/* Method 2: Lasso Copy / Split View Direct Paste */}
-            <div className="rounded-xl border border-teal-200 bg-white p-4 space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <span className="inline-flex items-center gap-1 rounded-full bg-teal-600 px-2.5 py-0.5 text-[11px] font-bold text-white">
-                  方法② 設定ゼロ（手書き・化学構造式に最強）
-                </span>
-                <span className="text-[11px] font-semibold text-slate-500">今すぐ使える</span>
-              </div>
-              <div className="font-bold text-slate-900">
-                GoodNotesの「なげなわ / ページコピー」→ そのまま直接貼り付け
-              </div>
-              <ol className="list-decimal list-inside space-y-1.5 text-slate-700 leading-relaxed">
-                <li>
-                  GoodNotesで覚えたいスライド・図表・化学構造式・手書きメモを「<strong>なげなわツール → スクリーンショットを撮る → コピー</strong>」（またはサムネイルから「<strong>ページをコピー</strong>」）
-                </li>
-                <li>
-                  この画面の「<strong>GoodNotes直接受け取り</strong>」タブにある「<strong>クリップボードから貼り付け</strong>」をタップ！（複数枚つづけて貼り付けOK）
-                </li>
-                <li>
-                  ファイル保存なしでそのまま画像が読み込まれ、Gemini AIが手書き文字や構造式を読み取って本質＆国試問題を作成します。
-                </li>
-              </ol>
-
-              <div className="rounded-lg bg-amber-50 border border-amber-200/80 p-2.5 text-[11px] text-amber-950 leading-relaxed">
-                <strong>💡 分厚い教科書PDFまるごとの場合：</strong>
-                GoodNotesの「自動バックアップ（iCloud / Google Drive）」をONにしておくと、毎回書き出さなくても「PDF / ファイル」タブから最新ノートを直接選べます。
-              </div>
+            <div className="rounded-xl border border-teal-100 bg-white p-3.5 space-y-1">
+              <div className="font-bold text-teal-800">② アプリ内でGoogleドライブ接続</div>
+              <p className="text-slate-600 leading-relaxed">
+                下の「<strong>Googleドライブ連携</strong>」タブの案内に沿って初回だけ接続すると、GoodNotesのフォルダ階層や「最近同期されたPDF」がそのまま表示されます。
+              </p>
+            </div>
+            <div className="rounded-xl border border-teal-100 bg-white p-3.5 space-y-1">
+              <div className="font-bold text-teal-800">③ チェックしてワンタップ問題化</div>
+              <p className="text-slate-600 leading-relaxed">
+                取り込みたい授業スライドPDFにチェック（複数まとめてOK）→ 試験区分を選んでボタンを押すだけで、本質カード・横断マップ・問題が完成します！
+              </p>
             </div>
           </div>
         </section>
@@ -833,16 +796,16 @@ export function LibraryView({
             <FileUp className="h-5 w-5 text-teal-600" />
             GoodNotes / 教科書・授業資料を取り込む
           </h2>
-          <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs font-semibold">
+          <div className="inline-flex flex-wrap rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs font-semibold">
             <button
               type="button"
-              onClick={() => setInputMode('direct')}
+              onClick={() => setInputMode('gdrive')}
               className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 transition cursor-pointer ${
-                inputMode === 'direct' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                inputMode === 'gdrive' ? 'bg-white text-teal-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              <Zap className="h-3.5 w-3.5" />
-              GoodNotes直接受け取り（ファイル不要）
+              <Cloud className="h-3.5 w-3.5" />
+              Googleドライブ連携（GoodNotes自動同期）
             </button>
             <button
               type="button"
@@ -852,15 +815,77 @@ export function LibraryView({
               }`}
             >
               <FileText className="h-3.5 w-3.5" />
-              PDFファイルから
+              PDFファイル選択
+            </button>
+            <button
+              type="button"
+              onClick={() => setInputMode('direct')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 transition cursor-pointer ${
+                inputMode === 'direct' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <Zap className="h-3.5 w-3.5" />
+              なげなわ画像・貼付
             </button>
           </div>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* Left: Direct Paste OR File Dropzone */}
+          {/* Left: Google Drive Auto-Sync OR Direct Paste OR File Dropzone */}
           <div className="lg:col-span-6 space-y-3">
-            {inputMode === 'direct' ? (
+            {inputMode === 'gdrive' ? (
+              <>
+                <GoogleDriveBrowserPanel
+                  googleClientId={settings.googleClientId}
+                  onSaveClientId={(clientId) =>
+                    onUpdateSettings({ ...settings, googleClientId: clientId })
+                  }
+                  selectedDriveItems={selectedDriveItems}
+                  onChangeSelectedItems={(items, token) => {
+                    setSelectedDriveItems(items);
+                    setDriveAccessToken(token);
+                    if (items.length === 1) {
+                      setCustomTitle(items[0].name.replace(/\.pdf$/i, ''));
+                    } else if (items.length > 1) {
+                      setCustomTitle('');
+                    }
+                  }}
+                  onDownloadSingleForPageRange={async (item, token) => {
+                    setErrorMsg(null);
+                    try {
+                      const file = await downloadDrivePdfAsFile(token, item);
+                      setSelectedDriveItems([]);
+                      setInputMode('pdf');
+                      await handleFilesPicked([file]);
+                      setUsePageRange(true);
+                      setSuccessNotice(
+                        `「${item.name}」を読み込みました。下で開始〜終了ページを指定して取り込めます。`
+                      );
+                    } catch (err) {
+                      setErrorMsg(err instanceof Error ? err.message : 'PDFの取得に失敗しました。');
+                    }
+                  }}
+                />
+
+                <label className="flex items-start gap-2.5 rounded-xl border border-indigo-200/80 bg-indigo-50/50 p-3 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={captureHandwritingImages}
+                    onChange={(e) => setCaptureHandwritingImages(e.target.checked)}
+                    className="mt-0.5 h-4 w-4 rounded border-slate-300 text-indigo-600"
+                  />
+                  <div className="text-xs">
+                    <div className="font-bold text-indigo-950 flex items-center gap-1.5">
+                      <ImageIcon className="h-3.5 w-3.5 text-indigo-600" />
+                      GoodNotes 手書きメモ・化学構造式・図表も画像解析する
+                    </div>
+                    <p className="text-[11px] text-indigo-900/75 mt-0.5">
+                      スライドを画像としてAI（Gemini）へ直接渡すため、手書き注釈やスキャン教科書も正確に読み取れます。
+                    </p>
+                  </div>
+                </label>
+              </>
+            ) : inputMode === 'direct' ? (
               <div className="space-y-3" onPaste={(e) => void handlePasteEvent(e)}>
                 <div className="flex flex-wrap gap-2">
                   <button
@@ -1099,12 +1124,16 @@ export function LibraryView({
               </label>
               <input
                 type="text"
-                disabled={inputMode === 'pdf' && selectedFiles.length > 1}
+                disabled={
+                  (inputMode === 'pdf' && selectedFiles.length > 1) ||
+                  (inputMode === 'gdrive' && selectedDriveItems.length > 1)
+                }
                 value={customTitle}
                 onChange={(e) => setCustomTitle(e.target.value)}
                 placeholder={
-                  inputMode === 'pdf' && selectedFiles.length > 1
-                    ? '複数PDFは各ファイル名から自動設定されます'
+                  (inputMode === 'pdf' && selectedFiles.length > 1) ||
+                  (inputMode === 'gdrive' && selectedDriveItems.length > 1)
+                    ? '複数PDFは各ノート・ファイル名から自動設定されます'
                     : '例：抗不整脈薬のVaughan Williams分類と心電図'
                 }
                 className="w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2 text-sm text-slate-900 disabled:bg-slate-100 disabled:text-slate-500 focus:border-teal-500 focus:outline-none focus:ring-2 focus:ring-teal-500/20"
@@ -1209,7 +1238,9 @@ export function LibraryView({
               ) : (
                 <>
                   <Sparkles className="h-4 w-4" />
-                  {inputMode === 'pdf' && selectedFiles.length > 1
+                  {inputMode === 'gdrive' && selectedDriveItems.length > 1
+                    ? `Googleドライブの ${selectedDriveItems.length}件 を一括取り込み＆問題生成`
+                    : inputMode === 'pdf' && selectedFiles.length > 1
                     ? `${selectedFiles.length}件のPDFを一括取り込み＆問題生成`
                     : '取り込んで「本質・教科横断・定期試験問題」を作成'}
                 </>
