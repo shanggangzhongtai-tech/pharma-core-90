@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   FileUp,
   FileText,
@@ -18,6 +18,9 @@ import {
   Image as ImageIcon,
   Layers,
   X,
+  ClipboardPaste,
+  Copy,
+  Zap,
 } from 'lucide-react';
 import {
   EXAM_TERM_LABELS,
@@ -34,7 +37,11 @@ import {
   type StudyUnit,
   type SubjectId,
 } from '../types/pharma';
-import { extractPdfContent, inspectPdfPageCount } from '../services/pdfService';
+import {
+  extractPdfContent,
+  inspectPdfPageCount,
+  type PdfPageImage,
+} from '../services/pdfService';
 import { analyzePdfToStudyUnit, type AnalyzedUnitPayload } from '../services/aiGeneratorService';
 import { SubjectBadge } from './SubjectBadge';
 import { EssenceCard } from './EssenceCard';
@@ -43,22 +50,72 @@ interface LibraryViewProps {
   units: StudyUnit[];
   questions: Question[];
   settings: AppSettings;
+  incomingImportMode?: string | null;
+  onClearIncomingImport?: () => void;
   onUnitAdded: (payload: AnalyzedUnitPayload) => Promise<void>;
   onUnitDeleted: (unitId: string) => Promise<void>;
   onUpdateEssence: (unitId: string, updated: EssenceBrief) => Promise<void>;
   onStartExamForUnits: (title: string, unitIds: string[], mode: 'regular_exam' | 'unit_drill') => void;
 }
 
+interface PastedImageItem {
+  id: string;
+  previewUrl: string;
+  base64Data: string;
+  label: string;
+}
+
+async function blobToJpegBase64(blob: Blob, maxWidth = 1200): Promise<{ previewUrl: string; base64Data: string }> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    const objUrl = URL.createObjectURL(blob);
+    img.onload = () => {
+      try {
+        const scale = Math.min(1, maxWidth / Math.max(1, img.width));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          URL.revokeObjectURL(objUrl);
+          reject(new Error('画像処理に失敗しました'));
+          return;
+        }
+        ctx.fillStyle = '#ffffff';
+        ctx.fillRect(0, 0, canvas.width, canvas.height);
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.8);
+        URL.revokeObjectURL(objUrl);
+        resolve({
+          previewUrl: dataUrl,
+          base64Data: dataUrl.split(',')[1] || '',
+        });
+      } catch (err) {
+        URL.revokeObjectURL(objUrl);
+        reject(err);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objUrl);
+      reject(new Error('画像の読み込みに失敗しました'));
+    };
+    img.src = objUrl;
+  });
+}
+
 export function LibraryView({
   units,
   questions,
   settings,
+  incomingImportMode,
+  onClearIncomingImport,
   onUnitAdded,
   onUnitDeleted,
   onUpdateEssence,
   onStartExamForUnits,
 }: LibraryViewProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
 
   // Upload state (supports multiple PDFs from GoodNotes / Files app)
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
@@ -68,9 +125,15 @@ export function LibraryView({
   const [usePageRange, setUsePageRange] = useState<boolean>(false);
   const [captureHandwritingImages, setCaptureHandwritingImages] = useState<boolean>(true);
   const [showGoodNotesGuide, setShowGoodNotesGuide] = useState<boolean>(false);
+  const [copiedShortcutUrl, setCopiedShortcutUrl] = useState<boolean>(false);
 
+  // Direct paste / GoodNotes Shortcut / Lasso image paste state
+  const [inputMode, setInputMode] = useState<'direct' | 'pdf'>(() =>
+    incomingImportMode === 'clipboard' ? 'direct' : 'pdf'
+  );
   const [manualText, setManualText] = useState('');
-  const [inputMode, setInputMode] = useState<'pdf' | 'text'>('pdf');
+  const [pastedImages, setPastedImages] = useState<PastedImageItem[]>([]);
+
   const [grade, setGrade] = useState<Grade>(2);
   const [semester, setSemester] = useState<Semester>('first');
   const [examTerm, setExamTerm] = useState<ExamTerm>('midterm');
@@ -89,6 +152,17 @@ export function LibraryView({
   const [expandedUnitId, setExpandedUnitId] = useState<string | null>(null);
   const [previewTextUnitId, setPreviewTextUnitId] = useState<string | null>(null);
 
+  const shortcutTargetUrl =
+    typeof window !== 'undefined'
+      ? `${window.location.origin}${window.location.pathname}?import=clipboard`
+      : 'https://shanggangzhongtai-tech.github.io/pharma-core-90/?import=clipboard';
+
+  useEffect(() => {
+    if (incomingImportMode === 'clipboard') {
+      setInputMode('direct');
+    }
+  }, [incomingImportMode]);
+
   const questionCountByUnit = useMemo(() => {
     const map = new Map<string, number>();
     for (const q of questions) {
@@ -97,9 +171,159 @@ export function LibraryView({
     return map;
   }, [questions]);
 
+  const handleCopyShortcutUrl = async () => {
+    try {
+      await navigator.clipboard.writeText(shortcutTargetUrl);
+      setCopiedShortcutUrl(true);
+      window.setTimeout(() => setCopiedShortcutUrl(false), 2000);
+    } catch {
+      // ignore
+    }
+  };
+
+  // Read clipboard (images AND/OR text) via one tap — ideal for GoodNotes Shortcuts & Lasso Copy!
+  const handleReadFromClipboard = async () => {
+    setErrorMsg(null);
+    try {
+      let gotSomething = false;
+
+      const clip = navigator.clipboard;
+      if (clip && typeof clip.read === 'function') {
+        try {
+          const items = await clip.read();
+          const newImages: PastedImageItem[] = [];
+          const textChunks: string[] = [];
+
+          for (const item of items) {
+            const imageType = item.types.find((t) => t.startsWith('image/'));
+            if (imageType) {
+              const blob = await item.getType(imageType);
+              const converted = await blobToJpegBase64(blob);
+              newImages.push({
+                id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                previewUrl: converted.previewUrl,
+                base64Data: converted.base64Data,
+                label: `GoodNotes画像 ${pastedImages.length + newImages.length + 1}`,
+              });
+              gotSomething = true;
+            }
+            if (item.types.includes('text/plain')) {
+              const blob = await item.getType('text/plain');
+              const txt = (await blob.text()).trim();
+              if (txt) {
+                textChunks.push(txt);
+                gotSomething = true;
+              }
+            }
+          }
+
+          if (newImages.length > 0) {
+            setPastedImages((prev) => [...prev, ...newImages].slice(0, 10));
+          }
+          if (textChunks.length > 0) {
+            setManualText((prev) => (prev ? `${prev}\n\n${textChunks.join('\n')}` : textChunks.join('\n')));
+          }
+        } catch {
+          // Fallback to readText
+          if (typeof clip.readText === 'function') {
+            const text = await clip.readText();
+            if (text.trim()) {
+              setManualText((prev) => (prev ? `${prev}\n\n${text.trim()}` : text.trim()));
+              gotSomething = true;
+            }
+          }
+        }
+      } else if (clip && typeof clip.readText === 'function') {
+        const text = await clip.readText();
+        if (text.trim()) {
+          setManualText((prev) => (prev ? `${prev}\n\n${text.trim()}` : text.trim()));
+          gotSomething = true;
+        }
+      }
+
+      if (gotSomething) {
+        onClearIncomingImport?.();
+        setSuccessNotice(
+          'GoodNotes / クリップボードから内容を読み込みました！科目と試験区分を確認して下のボタンを押してください。'
+        );
+      } else {
+        setErrorMsg(
+          'クリップボードが空です。GoodNotesで共有ショートカットを実行するか、なげなわツールでコピーしてからもう一度タップしてください（下の入力欄を長押し→ペーストでも貼り付けできます）。'
+        );
+      }
+    } catch {
+      setErrorMsg(
+        'ブラウザのクリップボード許可が必要です。下の入力エリアをタップして「ペースト（貼り付け）」するか、ブラウザでペーストを許可してください。'
+      );
+    }
+  };
+
+  // Support native Cmd+V / iPad Paste directly inside the direct area (handles both images & text!)
+  const handlePasteEvent = async (e: React.ClipboardEvent) => {
+    const items = Array.from(e.clipboardData?.items || []);
+    const imageItems = items.filter((item) => item.type.startsWith('image/'));
+    if (imageItems.length > 0) {
+      e.preventDefault();
+      const added: PastedImageItem[] = [];
+      for (const item of imageItems) {
+        const blob = item.getAsFile();
+        if (!blob) continue;
+        const converted = await blobToJpegBase64(blob);
+        added.push({
+          id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          previewUrl: converted.previewUrl,
+          base64Data: converted.base64Data,
+          label: `貼付スライド ${pastedImages.length + added.length + 1}`,
+        });
+      }
+      if (added.length > 0) {
+        setPastedImages((prev) => [...prev, ...added].slice(0, 10));
+        setSuccessNotice(`GoodNotesのスライド・手書き画像を ${added.length}枚 貼り付けました！`);
+      }
+    }
+  };
+
+  const handleExtraImagesPicked = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    const added: PastedImageItem[] = [];
+    for (const f of Array.from(files)) {
+      if (!f.type.startsWith('image/')) continue;
+      const converted = await blobToJpegBase64(f);
+      added.push({
+        id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        previewUrl: converted.previewUrl,
+        base64Data: converted.base64Data,
+        label: f.name,
+      });
+    }
+    if (added.length > 0) {
+      setPastedImages((prev) => [...prev, ...added].slice(0, 10));
+    }
+  };
+
   const handleFilesPicked = async (fileList: FileList | File[] | null | undefined) => {
     if (!fileList || fileList.length === 0) return;
     const arr = Array.from(fileList);
+
+    // If user drops image files directly onto dropzone, accept them in direct mode!
+    const onlyImages = arr.every((f) => f.type.startsWith('image/'));
+    if (onlyImages) {
+      setInputMode('direct');
+      const added: PastedImageItem[] = [];
+      for (const f of arr) {
+        const converted = await blobToJpegBase64(f);
+        added.push({
+          id: `img-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          previewUrl: converted.previewUrl,
+          base64Data: converted.base64Data,
+          label: f.name,
+        });
+      }
+      setPastedImages((prev) => [...prev, ...added].slice(0, 10));
+      setSuccessNotice(`スライド画像を ${added.length}枚 取り込みました！`);
+      return;
+    }
+
     setSelectedFiles(arr);
     setErrorMsg(null);
     setSuccessNotice(null);
@@ -114,7 +338,6 @@ export function LibraryView({
         setDetectedPageCount(count);
         setStartPage(1);
         setEndPage(count);
-        // 40ページ超の分厚い教科書PDFならページ範囲指定を提案表示
         setUsePageRange(count > 40);
       } catch {
         setDetectedPageCount(null);
@@ -142,26 +365,45 @@ export function LibraryView({
     setSuccessNotice(null);
 
     if (inputMode === 'pdf' && selectedFiles.length === 0) {
-      setErrorMsg('GoodNotesから書き出したPDFファイル（または.txt/.md）を選択してください。');
+      setErrorMsg('PDFファイル（または.txt/.md）を選択してください。ファイル経由が面倒な場合は「GoodNotes直接受け取り」タブが使えます。');
       return;
     }
-    if (inputMode === 'text' && manualText.trim().length < 20) {
-      setErrorMsg('教材・ノートのテキストを20文字以上入力してください。');
+    if (inputMode === 'direct' && manualText.trim().length < 15 && pastedImages.length === 0) {
+      setErrorMsg('GoodNotesからコピーしたテキスト、またはなげなわ／スクショ画像を1つ以上貼り付けてください。');
       return;
     }
 
     try {
-      if (inputMode === 'text') {
-        const fileName = customTitle.trim() ? `${customTitle.trim()}.txt` : '授業ノート.txt';
+      if (inputMode === 'direct') {
+        const pageImages: PdfPageImage[] = pastedImages.map((img, i) => ({
+          pageNum: i + 1,
+          mimeType: 'image/jpeg',
+          base64Data: img.base64Data,
+        }));
+        const fileName = customTitle.trim()
+          ? `${customTitle.trim()} (GoodNotes直接)`
+          : pastedImages.length > 0
+          ? `GoodNotesスライド画像 (${pastedImages.length}枚)`
+          : 'GoodNotes直接取り込み';
+
+        const textBody =
+          manualText.trim() ||
+          `GoodNotesから直接貼り付けられたスライド・手書きノート画像（${pastedImages.length}枚）。画像内の文字・図表・化学構造式・手書きメモから本質と問題を作成。`;
+
         setProcessingStatus(
           settings.geminiApiKey.trim()
-            ? 'Gemini AIで「本質ブリーフィング・教科横断リンク・国試レベル問題」を生成中...'
-            : 'テキストを解析し、本質ブリーフィング・教科横断リンク・確認問題を生成中...'
+            ? `Gemini AIでGoodNotes内容${
+                pageImages.length > 0 ? `（画像${pageImages.length}枚含む）` : ''
+              }を解析し、本質・教科横断・問題を生成中...`
+            : 'GoodNotes取り込み内容を解析し、本質ブリーフィング・確認問題を生成中...'
         );
+
         const payload = await analyzePdfToStudyUnit({
           fileName,
-          pageCount: Math.max(1, Math.ceil(manualText.trim().length / 1500)),
-          extractedText: manualText.trim(),
+          pageCount: Math.max(1, pageImages.length, Math.ceil(textBody.length / 1500)),
+          extractedText: textBody,
+          pageImages,
+          isLikelyScanned: pageImages.length > 0 && manualText.trim().length < 20,
           subject,
           grade,
           semester,
@@ -170,13 +412,18 @@ export function LibraryView({
           existingUnits: units,
           settings,
         });
+
         await onUnitAdded(payload);
         setManualText('');
+        setPastedImages([]);
         setCustomTitle('');
+        onClearIncomingImport?.();
         setExpandedUnitId(payload.unit.id);
         setSuccessNotice(
           payload.usedAi
             ? `「${payload.unit.title}」を登録し、本質カード・教科横断リンク(${payload.links.length}件)・国試問題(${payload.questions.length}問)をAI生成しました！`
+            : pageImages.length > 0 && !settings.geminiApiKey.trim()
+            ? '画像を登録しました（※手書き・スライド画像の中身を自動読取するには設定画面でGemini APIキーを登録してください）。'
             : payload.notice || `「${payload.unit.title}」を登録しました。`
         );
         return;
@@ -269,7 +516,7 @@ export function LibraryView({
         );
       } else if (totalFiles > 1) {
         setSuccessNotice(
-          `GoodNotes / PDFファイル ${addedTitles.length}件を一括登録しました（計 ${totalQuestionsAdded}問・横断リンク ${totalLinksAdded}件を生成）。`
+          `PDFファイル ${addedTitles.length}件を一括登録しました（計 ${totalQuestionsAdded}問・横断リンク ${totalLinksAdded}件を生成）。`
         );
       } else {
         setSuccessNotice(
@@ -337,12 +584,37 @@ export function LibraryView({
 
   return (
     <div className="space-y-6 animate-fade-in">
+      {/* Incoming GoodNotes Shortcut One-Tap Receive Banner */}
+      {incomingImportMode === 'clipboard' && (
+        <div className="rounded-2xl bg-gradient-to-r from-indigo-600 via-teal-600 to-sky-600 p-4 sm:p-5 text-white shadow-md flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 animate-fade-in">
+          <div className="flex items-start gap-3">
+            <Zap className="h-6 w-6 text-amber-300 shrink-0 mt-0.5" />
+            <div>
+              <div className="text-sm sm:text-base font-extrabold">
+                GoodNotes（ショートカット）から届きました！
+              </div>
+              <p className="text-xs text-white/90 mt-0.5">
+                下のボタンを押すと、ファイルアプリを経由せずにそのまま中身を取り込めます。
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleReadFromClipboard()}
+            className="inline-flex items-center gap-2 rounded-xl bg-amber-300 px-5 py-2.5 text-xs sm:text-sm font-extrabold text-slate-950 hover:bg-amber-200 transition cursor-pointer shrink-0"
+          >
+            <ClipboardPaste className="h-4 w-4" />
+            ワンタップで受け取る
+          </button>
+        </div>
+      )}
+
       {/* Header */}
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-3">
         <div>
           <h1 className="text-2xl font-bold text-slate-900">教材PDF読み込み ＆ 定期試験別ライブラリ</h1>
           <p className="text-sm text-slate-600 mt-1">
-            GoodNotesの教科書・授業スライドPDFを「学年 × 前期/後期 × 中間/期末」で仕分け登録し、本質カードと試験問題を自動構築します。
+            GoodNotesからの直接受け取り（ショートカット / なげなわコピー）やPDF取り込みで、定期試験別の本質カードと問題を構築します。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
@@ -352,7 +624,7 @@ export function LibraryView({
             className="inline-flex items-center gap-1.5 rounded-xl border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-bold text-indigo-800 hover:bg-indigo-100 transition cursor-pointer"
           >
             <Tablet className="h-4 w-4 text-indigo-600" />
-            GoodNotesからの読み込み手順
+            ファイル経由なしでGoodNotesから直接送る設定
             {showGoodNotesGuide ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
           </button>
           <div className="inline-flex items-center gap-2 rounded-xl border border-teal-200 bg-teal-50 px-3 py-1.5 text-xs font-semibold text-teal-800">
@@ -364,17 +636,17 @@ export function LibraryView({
         </div>
       </div>
 
-      {/* GoodNotes Integration Step-by-Step Guide */}
+      {/* GoodNotes Direct Send Guide (No Files App needed!) */}
       {showGoodNotesGuide && (
-        <section className="rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50/80 via-white to-sky-50/70 p-5 shadow-xs space-y-4 animate-fade-in">
+        <section className="rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50/80 via-white to-teal-50/70 p-5 shadow-xs space-y-4 animate-fade-in">
           <div className="flex items-start justify-between gap-3">
             <div>
               <h2 className="text-sm sm:text-base font-bold text-indigo-950 flex items-center gap-2">
-                <Tablet className="h-5 w-5 text-indigo-600" />
-                GoodNotes（iPad / iPhone / Mac）から教科書・授業スライドPDFを読み込む方法
+                <Zap className="h-5 w-5 text-indigo-600" />
+                ファイルアプリ不要！GoodNotesから直接このアプリへ送る2つの方法
               </h2>
               <p className="text-xs text-slate-600 mt-0.5">
-                手書きメモやハイライト付きのスライド・分厚い教科書PDFもそのまま取り込めます。
+                iPadOSの仕様上、Webアプリ単体では共有メニューに出ませんが、Apple純正「ショートカット」を1回（30秒）作るだけでGoodNotesの共有メニューに直接ボタンを追加できます。
               </p>
             </div>
             <button
@@ -386,47 +658,76 @@ export function LibraryView({
             </button>
           </div>
 
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
-            <div className="rounded-xl border border-indigo-100 bg-white p-3.5 space-y-1.5">
-              <div className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-indigo-600 text-[11px] font-bold text-white">
-                1
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+            {/* Method 1: Apple Shortcuts */}
+            <div className="rounded-xl border border-indigo-200 bg-white p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1 rounded-full bg-indigo-600 px-2.5 py-0.5 text-[11px] font-bold text-white">
+                  方法① 一番ラク（共有メニューに直接追加）
+                </span>
+                <span className="text-[11px] font-semibold text-slate-500">初回30秒だけ設定</span>
               </div>
-              <div className="font-bold text-slate-900">GoodNotesでPDF書き出し</div>
-              <p className="text-slate-600 leading-relaxed">
-                対象のノートを開き、右上の<strong>共有アイコン（↑）</strong> →「<strong>すべてを書き出す</strong>」または「<strong>このページを書き出す</strong>」→ 形式「<strong>PDF</strong>」を選択。
-                <br />
-                ※データ形式は「<strong>編集可能（テキスト検索対応）</strong>」がおすすめ！そのまま「<strong>“ファイル”に保存</strong>」します。
-              </p>
+              <div className="font-bold text-slate-900">
+                iPadの「ショートカット」アプリで「PharmaCore 90へ送る」を作成
+              </div>
+              <ol className="list-decimal list-inside space-y-1.5 text-slate-700 leading-relaxed">
+                <li>
+                  iPadの純正「<strong>ショートカット</strong>」アプリを開き「<strong>＋</strong>」→ 名前を「<strong>PharmaCore 90へ送る</strong>」にし、詳細（i）から「<strong>共有シートに表示</strong>（PDFを受け取る）」をON
+                </li>
+                <li>
+                  アクションを3つ並べる：
+                  <div className="mt-1 rounded-lg bg-slate-50 border border-slate-200 p-2 font-medium text-[11px] space-y-0.5">
+                    <div>① 「<strong>PDFからテキストを取得</strong>」（入力：ショートカットの入力）</div>
+                    <div>② 「<strong>クリップボードにコピー</strong>」（PDFからのテキスト）</div>
+                    <div>③ 「<strong>URLを開く</strong>」（下の専用URLを貼り付け）</div>
+                  </div>
+                </li>
+                <li>
+                  あとは毎回 GoodNotes で「共有（↑）」→「すべてを書き出す（PDF）」→「<strong>PharmaCore 90へ送る</strong>」を選ぶだけで、このアプリが自動で開いて1タップで取り込めます！
+                </li>
+              </ol>
+
+              <div className="flex items-center gap-2 rounded-lg border border-teal-200 bg-teal-50/70 p-2">
+                <code className="text-[11px] text-teal-950 truncate flex-1">{shortcutTargetUrl}</code>
+                <button
+                  type="button"
+                  onClick={() => void handleCopyShortcutUrl()}
+                  className="inline-flex items-center gap-1 rounded-md bg-teal-600 px-2.5 py-1 text-[11px] font-bold text-white hover:bg-teal-700 shrink-0 cursor-pointer"
+                >
+                  <Copy className="h-3 w-3" />
+                  {copiedShortcutUrl ? 'コピー済' : 'URLコピー'}
+                </button>
+              </div>
             </div>
 
-            <div className="rounded-xl border border-indigo-100 bg-white p-3.5 space-y-1.5">
-              <div className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-indigo-600 text-[11px] font-bold text-white">
-                2
+            {/* Method 2: Lasso Copy / Split View Direct Paste */}
+            <div className="rounded-xl border border-teal-200 bg-white p-4 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1 rounded-full bg-teal-600 px-2.5 py-0.5 text-[11px] font-bold text-white">
+                  方法② 設定ゼロ（手書き・化学構造式に最強）
+                </span>
+                <span className="text-[11px] font-semibold text-slate-500">今すぐ使える</span>
               </div>
-              <div className="font-bold text-slate-900">このアプリへ読み込み（Split View対応）</div>
-              <p className="text-slate-600 leading-relaxed">
-                下の枠をタップして「ファイル」アプリから保存したPDFを選択（<strong>複数PDFの同時選択OK</strong>）。
-                <br />
-                iPadなら <strong>Split View</strong> で「ファイル」アプリと並べて、PDFをそのまま下の枠へドラッグ＆ドロップするのも最速です！
-              </p>
-            </div>
-
-            <div className="rounded-xl border border-indigo-100 bg-white p-3.5 space-y-1.5">
-              <div className="inline-flex h-6 w-6 items-center justify-center rounded-full bg-indigo-600 text-[11px] font-bold text-white">
-                3
+              <div className="font-bold text-slate-900">
+                GoodNotesの「なげなわ / ページコピー」→ そのまま直接貼り付け
               </div>
-              <div className="font-bold text-slate-900">分厚い教科書＆手書きメモのコツ</div>
-              <p className="text-slate-600 leading-relaxed">
-                ページ数の多い教科書PDFは、選択後に表示される<strong>「ページ範囲指定（例：p.45〜p.72）」</strong>で試験範囲だけ切り出せます。
-                <br />
-                手書き書き込みや化学構造式・スキャンPDFは、下の<strong>「GoodNotes手書き・図表スライドも画像解析」</strong>をON＋Gemini API連携で高精度に読取ります。
-              </p>
-            </div>
-          </div>
+              <ol className="list-decimal list-inside space-y-1.5 text-slate-700 leading-relaxed">
+                <li>
+                  GoodNotesで覚えたいスライド・図表・化学構造式・手書きメモを「<strong>なげなわツール → スクリーンショットを撮る → コピー</strong>」（またはサムネイルから「<strong>ページをコピー</strong>」）
+                </li>
+                <li>
+                  この画面の「<strong>GoodNotes直接受け取り</strong>」タブにある「<strong>クリップボードから貼り付け</strong>」をタップ！（複数枚つづけて貼り付けOK）
+                </li>
+                <li>
+                  ファイル保存なしでそのまま画像が読み込まれ、Gemini AIが手書き文字や構造式を読み取って本質＆国試問題を作成します。
+                </li>
+              </ol>
 
-          <div className="rounded-xl bg-white/90 border border-teal-200/70 px-3.5 py-2.5 text-[11px] text-teal-900">
-            <strong>💡 iPadホーム画面への追加：</strong>
-            Safariの共有ボタン（↑）→「ホーム画面に追加」をしておくと、GoodNotesの隣にアプリとして配置でき、毎回ワンタップで開けます。
+              <div className="rounded-lg bg-amber-50 border border-amber-200/80 p-2.5 text-[11px] text-amber-950 leading-relaxed">
+                <strong>💡 分厚い教科書PDFまるごとの場合：</strong>
+                GoodNotesの「自動バックアップ（iCloud / Google Drive）」をONにしておくと、毎回書き出さなくても「PDF / ファイル」タブから最新ノートを直接選べます。
+              </div>
+            </div>
           </div>
         </section>
       )}
@@ -436,34 +737,111 @@ export function LibraryView({
         <div className="flex flex-wrap items-center justify-between gap-3 mb-4">
           <h2 className="text-base font-bold text-slate-900 flex items-center gap-2">
             <FileUp className="h-5 w-5 text-teal-600" />
-            GoodNotes / 教科書・授業PDFを取り込む
+            GoodNotes / 教科書・授業資料を取り込む
           </h2>
           <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs font-semibold">
             <button
               type="button"
-              onClick={() => setInputMode('pdf')}
-              className={`rounded-md px-3 py-1.5 transition cursor-pointer ${
-                inputMode === 'pdf' ? 'bg-white text-teal-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              onClick={() => setInputMode('direct')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 transition cursor-pointer ${
+                inputMode === 'direct' ? 'bg-white text-indigo-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              GoodNotes / PDFから
+              <Zap className="h-3.5 w-3.5" />
+              GoodNotes直接受け取り（ファイル不要）
             </button>
             <button
               type="button"
-              onClick={() => setInputMode('text')}
-              className={`rounded-md px-3 py-1.5 transition cursor-pointer ${
-                inputMode === 'text' ? 'bg-white text-teal-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+              onClick={() => setInputMode('pdf')}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 transition cursor-pointer ${
+                inputMode === 'pdf' ? 'bg-white text-teal-700 shadow-xs' : 'text-slate-600 hover:text-slate-900'
               }`}
             >
-              テキスト貼り付け
+              <FileText className="h-3.5 w-3.5" />
+              PDFファイルから
             </button>
           </div>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
-          {/* Left: File dropzone or text area */}
+          {/* Left: Direct Paste OR File Dropzone */}
           <div className="lg:col-span-6 space-y-3">
-            {inputMode === 'pdf' ? (
+            {inputMode === 'direct' ? (
+              <div className="space-y-3" onPaste={(e) => void handlePasteEvent(e)}>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void handleReadFromClipboard()}
+                    className="flex-1 inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-xs sm:text-sm font-bold text-white shadow-xs hover:bg-indigo-700 transition cursor-pointer"
+                  >
+                    <ClipboardPaste className="h-4 w-4" />
+                    GoodNotesからコピーした内容・画像を貼り付け
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => imageInputRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2.5 text-xs font-bold text-slate-700 hover:bg-slate-50 transition cursor-pointer"
+                  >
+                    <ImageIcon className="h-4 w-4 text-teal-600" />
+                    スクショ選択
+                  </button>
+                  <input
+                    ref={imageInputRef}
+                    type="file"
+                    multiple
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => void handleExtraImagesPicked(e.target.files)}
+                  />
+                </div>
+
+                {/* Pasted GoodNotes images preview */}
+                {pastedImages.length > 0 && (
+                  <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 space-y-2">
+                    <div className="flex items-center justify-between text-xs font-bold text-indigo-900">
+                      <span>貼り付け済みスライド・手書き画像（{pastedImages.length} / 10枚）</span>
+                      <button
+                        type="button"
+                        onClick={() => setPastedImages([])}
+                        className="text-[11px] text-rose-600 hover:underline cursor-pointer"
+                      >
+                        すべてクリア
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-3 sm:grid-cols-4 gap-2">
+                      {pastedImages.map((img) => (
+                        <div
+                          key={img.id}
+                          className="relative group rounded-lg overflow-hidden border border-indigo-200 bg-white aspect-[4/3]"
+                        >
+                          <img src={img.previewUrl} alt={img.label} className="h-full w-full object-cover" />
+                          <button
+                            type="button"
+                            onClick={() => setPastedImages((prev) => prev.filter((p) => p.id !== img.id))}
+                            className="absolute top-1 right-1 rounded-full bg-slate-900/75 p-0.5 text-white hover:bg-rose-600 cursor-pointer"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                    抽出テキスト / 授業メモ（この欄で直接ペースト・画像貼付もOK）
+                  </label>
+                  <textarea
+                    rows={pastedImages.length > 0 ? 4 : 7}
+                    value={manualText}
+                    onChange={(e) => setManualText(e.target.value)}
+                    placeholder="GoodNotesの共有ショートカットで送られたPDFテキストや、コピーした授業テキスト・重要メモがここに入ります。スライド画像だけを貼り付けた場合は空欄のままでOK！"
+                    className="w-full rounded-xl border border-slate-300 bg-slate-50/50 p-3 text-sm text-slate-800 focus:border-indigo-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/20"
+                  />
+                </div>
+              </div>
+            ) : (
               <>
                 <div
                   onDragOver={(e) => {
@@ -489,7 +867,7 @@ export function LibraryView({
                     ref={fileInputRef}
                     type="file"
                     multiple
-                    accept="application/pdf,.pdf,text/plain,.txt,.md"
+                    accept="application/pdf,.pdf,image/*,text/plain,.txt,.md"
                     className="hidden"
                     onChange={(e) => void handleFilesPicked(e.target.files)}
                   />
@@ -539,10 +917,10 @@ export function LibraryView({
                         <FileUp className="h-6 w-6" />
                       </div>
                       <p className="text-sm font-bold text-slate-800">
-                        GoodNotesで書き出したPDFをタップ選択 or ドロップ
+                        教科書・授業PDFをタップ選択 or ドロップ
                       </p>
                       <p className="text-xs text-slate-500 mt-1">
-                        複数スライドの一括選択OK ・ 教科書PDFのページ範囲切り出し対応
+                        複数PDFの一括選択OK ・ ページ範囲指定対応 ・ 画像ドロップも可
                       </p>
                     </>
                   )}
@@ -616,19 +994,6 @@ export function LibraryView({
                   </div>
                 </label>
               </>
-            ) : (
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                  授業レジュメや教科書の要点テキストを貼り付け
-                </label>
-                <textarea
-                  rows={9}
-                  value={manualText}
-                  onChange={(e) => setManualText(e.target.value)}
-                  placeholder="例：β遮断薬は交感神経β受容体を競合的に遮断する。プロプラノロールは非選択的β遮断薬であり、気管支β2遮断により喘息発作を誘発するため気管支喘息患者には禁忌である..."
-                  className="w-full rounded-xl border border-slate-300 bg-slate-50/50 p-3 text-sm text-slate-800 focus:border-teal-500 focus:bg-white focus:outline-none focus:ring-2 focus:ring-teal-500/20"
-                />
-              </div>
             )}
           </div>
 
@@ -636,15 +1001,15 @@ export function LibraryView({
           <div className="lg:col-span-6 space-y-4">
             <div>
               <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                単元タイトル（空欄または複数PDF時はファイル名・内容から自動設定）
+                単元タイトル（空欄または複数PDF時は内容・ファイル名から自動設定）
               </label>
               <input
                 type="text"
-                disabled={selectedFiles.length > 1}
+                disabled={inputMode === 'pdf' && selectedFiles.length > 1}
                 value={customTitle}
                 onChange={(e) => setCustomTitle(e.target.value)}
                 placeholder={
-                  selectedFiles.length > 1
+                  inputMode === 'pdf' && selectedFiles.length > 1
                     ? '複数PDFは各ファイル名から自動設定されます'
                     : '例：抗不整脈薬のVaughan Williams分類と心電図'
                 }
@@ -750,7 +1115,7 @@ export function LibraryView({
               ) : (
                 <>
                   <Sparkles className="h-4 w-4" />
-                  {selectedFiles.length > 1
+                  {inputMode === 'pdf' && selectedFiles.length > 1
                     ? `${selectedFiles.length}件のPDFを一括取り込み＆問題生成`
                     : '取り込んで「本質・教科横断・定期試験問題」を作成'}
                 </>
@@ -823,7 +1188,7 @@ export function LibraryView({
                 : '検索条件に一致する教材・単元がありません'}
             </p>
             <p className="text-xs text-slate-500">
-              上のパネルから GoodNotes で書き出した教科書・授業スライドPDFを取り込んで、最初の単元を登録しましょう！
+              上の「GoodNotes直接受け取り」または「PDFファイルから」最初の単元を取り込んでスタートしましょう！
             </p>
           </div>
         ) : (
@@ -956,7 +1321,7 @@ export function LibraryView({
                           <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-4 animate-fade-in">
                             <div className="flex items-center justify-between mb-2">
                               <span className="text-xs font-bold text-slate-700">
-                                抽出されたPDFテキスト（{unit.sourceFileName}）
+                                抽出されたテキスト（{unit.sourceFileName}）
                               </span>
                               {unit.pdfDataUrl && (
                                 <a

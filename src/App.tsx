@@ -5,7 +5,6 @@ import {
   Network,
   ClipboardCheck,
   Settings,
-  Compass,
   Menu,
   X,
   Loader2,
@@ -45,7 +44,19 @@ function shuffleArray<T>(arr: T[]): T[] {
 }
 
 export function App() {
-  const [activeTab, setActiveTab] = useState<NavTab>('dashboard');
+  const [activeTab, setActiveTab] = useState<NavTab>(() => {
+    if (typeof window !== 'undefined') {
+      const params = new URLSearchParams(window.location.search);
+      if (params.get('import')) return 'library';
+    }
+    return 'dashboard';
+  });
+  const [incomingImportMode, setIncomingImportMode] = useState<string | null>(() => {
+    if (typeof window !== 'undefined') {
+      return new URLSearchParams(window.location.search).get('import');
+    }
+    return null;
+  });
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [loading, setLoading] = useState(true);
 
@@ -192,9 +203,11 @@ export function App() {
       {/* Desktop Sidebar */}
       <aside className="hidden lg:flex lg:w-68 lg:flex-col lg:fixed lg:inset-y-0 border-r border-slate-200 bg-white z-30">
         <div className="flex items-center gap-3 px-5 py-5 border-b border-slate-100">
-          <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-gradient-to-br from-teal-600 to-sky-600 text-white shadow-sm">
-            <Compass className="h-5 w-5" />
-          </div>
+          <img
+            src="./app-icon.png"
+            alt="PharmaCore 90"
+            className="h-10 w-10 rounded-2xl object-cover shadow-sm ring-1 ring-slate-900/10"
+          />
           <div>
             <div className="text-base font-extrabold tracking-tight text-slate-900">PharmaCore 90</div>
             <div className="text-[11px] font-semibold text-teal-700">本質理解 × 国試9割合格</div>
@@ -242,9 +255,11 @@ export function App() {
       {/* Mobile Header */}
       <header className="lg:hidden sticky top-0 z-30 flex items-center justify-between border-b border-slate-200 bg-white/95 backdrop-blur-xs px-4 py-3">
         <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-teal-600 to-sky-600 text-white">
-            <Compass className="h-4 w-4" />
-          </div>
+          <img
+            src="./app-icon.png"
+            alt="PharmaCore 90"
+            className="h-8 w-8 rounded-xl object-cover shadow-xs ring-1 ring-slate-900/10"
+          />
           <span className="text-sm font-extrabold text-slate-900">PharmaCore 90</span>
         </div>
         <button
@@ -322,6 +337,13 @@ export function App() {
               units={units}
               questions={questions}
               settings={settings}
+              incomingImportMode={incomingImportMode}
+              onClearIncomingImport={() => {
+                setIncomingImportMode(null);
+                if (typeof window !== 'undefined' && window.location.search) {
+                  window.history.replaceState({}, '', window.location.pathname);
+                }
+              }}
               onUnitAdded={handleUnitAdded}
               onUnitDeleted={handleUnitDeleted}
               onUpdateEssence={handleUpdateEssence}
