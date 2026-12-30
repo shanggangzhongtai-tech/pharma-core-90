@@ -172,10 +172,10 @@ export function App() {
 
   const navItems: Array<{ id: NavTab; label: string; sub: string; icon: typeof LayoutDashboard }> = [
     { id: 'dashboard', label: '9割ダッシュボード', sub: '達成率・弱点分析', icon: LayoutDashboard },
-    { id: 'library', label: '教材PDF・定期試験', sub: '学年/期/中間・期末', icon: FileText },
+    { id: 'library', label: '教材PDF・定期試験', sub: 'GoodNotes / 学年・中間期末', icon: FileText },
     { id: 'cross', label: '教科横断マップ', sub: '図・表・ひとことまとめ', icon: Network },
     { id: 'exams', label: 'テスト・国試総まとめ', sub: '範囲自由選択テスト', icon: ClipboardCheck },
-    { id: 'settings', label: '設定・AI連携', sub: 'Gemini API・バックアップ', icon: Settings },
+    { id: 'settings', label: '設定・AI連携・初期化', sub: 'Gemini API・初期化・復元', icon: Settings },
   ];
 
   if (loading) {

@@ -16,6 +16,7 @@ import {
 } from '../data/seedData';
 
 const SETTINGS_STORAGE_KEY = 'pharmacore90_settings_v1';
+const SKIP_AUTO_SEED_KEY = 'pharmacore90_skip_auto_seed_v1';
 
 export const DEFAULT_SETTINGS: AppSettings = {
   geminiApiKey: '',
@@ -63,6 +64,12 @@ let initialized = false;
 
 export async function ensureDatabaseSeeded(): Promise<void> {
   if (initialized) return;
+  const skipAutoSeed = localStorage.getItem(SKIP_AUTO_SEED_KEY) === 'true';
+  if (skipAutoSeed) {
+    initialized = true;
+    return;
+  }
+
   const count = await db.units.count();
   if (count === 0) {
     await db.transaction('rw', [db.units, db.links, db.stories, db.questions, db.attempts], async () => {
@@ -76,7 +83,37 @@ export async function ensureDatabaseSeeded(): Promise<void> {
   initialized = true;
 }
 
+/**
+ * 完全初期化：すべての単元・問題・リンク・履歴を消去し、真っさらな状態（0件）から開始する
+ */
+export async function clearAllDataCompletely(alsoResetSettings = false): Promise<void> {
+  localStorage.setItem(SKIP_AUTO_SEED_KEY, 'true');
+  initialized = true;
+  await db.transaction('rw', [db.units, db.links, db.stories, db.questions, db.attempts], async () => {
+    await db.units.clear();
+    await db.links.clear();
+    await db.stories.clear();
+    await db.questions.clear();
+    await db.attempts.clear();
+  });
+  if (alsoResetSettings) {
+    localStorage.removeItem(SETTINGS_STORAGE_KEY);
+  }
+}
+
+/**
+ * 成績・テスト履歴のみ初期化：登録したPDF・単元・本質・問題はそのままでスコアだけリセットする
+ */
+export async function clearAttemptsOnly(): Promise<void> {
+  await db.attempts.clear();
+}
+
+/**
+ * 初期サンプルデータへリセット：薬学サンプル8単元・16問を再投入する
+ */
 export async function resetToSampleData(): Promise<void> {
+  localStorage.removeItem(SKIP_AUTO_SEED_KEY);
+  initialized = true;
   await db.transaction('rw', [db.units, db.links, db.stories, db.questions, db.attempts], async () => {
     await db.units.clear();
     await db.links.clear();
@@ -120,6 +157,8 @@ export async function importAllData(jsonString: string): Promise<{ unitCount: nu
   if (!Array.isArray(parsed.units) || !Array.isArray(parsed.questions)) {
     throw new Error('バックアップJSONの形式が正しくありません。');
   }
+  localStorage.setItem(SKIP_AUTO_SEED_KEY, 'true');
+  initialized = true;
   await db.transaction('rw', [db.units, db.links, db.stories, db.questions, db.attempts], async () => {
     await db.units.clear();
     await db.links.clear();

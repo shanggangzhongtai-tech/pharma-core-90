@@ -16,6 +16,8 @@ import {
   formatExamBucketLabel,
 } from '../types/pharma';
 
+import type { PdfPageImage } from './pdfService';
+
 export interface AnalyzedUnitPayload {
   unit: StudyUnit;
   links: CrossSubjectLink[];
@@ -30,6 +32,8 @@ interface AnalyzeInput {
   pageCount: number;
   extractedText: string;
   pdfDataUrl?: string;
+  pageImages?: PdfPageImage[];
+  isLikelyScanned?: boolean;
   subject: SubjectId;
   grade: Grade;
   semester: Semester;
@@ -43,17 +47,35 @@ function uid(prefix: string): string {
   return `${prefix}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
 }
 
-async function callGeminiJson<T>(prompt: string, settings: AppSettings): Promise<T> {
+async function callGeminiJson<T>(
+  prompt: string,
+  settings: AppSettings,
+  pageImages: PdfPageImage[] = []
+): Promise<T> {
   const model = settings.geminiModel || 'gemini-2.5-flash';
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
     model
   )}:generateContent?key=${encodeURIComponent(settings.geminiApiKey.trim())}`;
 
+  const parts: Array<
+    | { text: string }
+    | { inline_data: { mime_type: string; data: string } }
+  > = [{ text: prompt }];
+
+  for (const img of pageImages.slice(0, 10)) {
+    parts.push({
+      inline_data: {
+        mime_type: img.mimeType,
+        data: img.base64Data,
+      },
+    });
+  }
+
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
+      contents: [{ role: 'user', parts }],
       generationConfig: {
         temperature: 0.35,
         responseMimeType: 'application/json',
@@ -128,8 +150,12 @@ export async function analyzePdfToStudyUnit(input: AnalyzeInput): Promise<Analyz
       }));
 
       const clippedText = input.extractedText.slice(0, 22000);
+      const imageNote =
+        input.pageImages && input.pageImages.length > 0
+          ? `\n【添付画像について】GoodNotesの書き出しスライド・教科書ページ（計${input.pageImages.length}ページ）を画像としても添付しています。テキストだけでなく画像内の手書きメモ・赤線・図表・化学構造式もすべて読み取って反映してください。`
+          : '';
       const prompt = `あなたは薬剤師国家試験で9割以上（90%+）の得点を取るための超一流の薬学教育エキスパートです。
-以下の授業・教科書PDFの抽出テキストを分析し、学習単元データとテスト問題をJSON形式で生成してください。
+以下の授業・教科書PDF（GoodNotesからの書き出しスライド等を含む）の内容を分析し、学習単元データとテスト問題をJSON形式で生成してください。${imageNote}
 
 【最重要要件】
 学生は「暗記の前に、その単元が本質的に何のために・なぜ行っているのか」を明確に理解することを最も重視しています。
@@ -192,7 +218,7 @@ ${clippedText}
 - correctIndices は 0始まりの配列インデックスで、choicesの範囲内に収めてください。
 - links の targetUnitId は必ず「すでにアプリに登録されている他単元一覧」に存在する id のみを使用してください。関連が薄い場合は空配列で構いません。`;
 
-      const ai = await callGeminiJson<GeminiUnitResponse>(prompt, input.settings);
+      const ai = await callGeminiJson<GeminiUnitResponse>(prompt, input.settings, input.pageImages || []);
 
       const validExistingIds = new Set(input.existingUnits.map((u) => u.id));
       const unit: StudyUnit = {

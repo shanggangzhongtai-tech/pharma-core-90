@@ -283,7 +283,25 @@ export function DashboardView({
               )}
             </div>
 
-            {stats.priorityUnits.length === 0 ? (
+            {units.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-slate-300 bg-slate-50 p-5 text-center space-y-2.5">
+                <Compass className="h-8 w-8 text-teal-600 mx-auto" />
+                <div className="text-sm font-bold text-slate-900">
+                  まだ単元が登録されていません（初期化済み）
+                </div>
+                <p className="text-xs text-slate-600">
+                  GoodNotesから書き出した教科書・授業スライドPDFを取り込んで、自分専用の9割突破データベースを始めましょう。
+                </p>
+                <button
+                  type="button"
+                  onClick={() => onNavigate('library')}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-teal-600 px-4 py-2 text-xs font-bold text-white hover:bg-teal-700 transition cursor-pointer"
+                >
+                  <FileUp className="h-3.5 w-3.5" />
+                  最初のPDFを取り込む
+                </button>
+              </div>
+            ) : stats.priorityUnits.length === 0 ? (
               <div className="rounded-2xl border border-emerald-200 bg-emerald-50 p-5 text-center space-y-2">
                 <Trophy className="h-8 w-8 text-emerald-600 mx-auto" />
                 <div className="text-sm font-bold text-emerald-900">
